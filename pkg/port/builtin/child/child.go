@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/rootless-containers/rootlesskit/v3/pkg/port"
 	"github.com/rootless-containers/rootlesskit/v3/pkg/port/builtin/msg"
 	opaquepkg "github.com/rootless-containers/rootlesskit/v3/pkg/port/builtin/opaque"
+	"github.com/sirupsen/logrus"
 )
 
 // probeTimeout bounds every backend-probe subprocess so a stuck or slow
@@ -49,6 +51,10 @@ type childDriver struct {
 	// real transparent connection.
 	routingSetup sync.Once
 	routingReady bool
+
+	// dialFallbackWarned ensures that the transparent dial fallback is
+	// reported at the warning level only once.
+	dialFallbackWarned sync.Once
 }
 
 func (d *childDriver) RunChildDriver(opaque map[string]string, quit <-chan struct{}, detachedNetNSPath string) error {
@@ -267,6 +273,10 @@ func (d *childDriver) handleConnectRequest(c *net.UnixConn, req *msg.Request) er
 		targetConn, err = transparentDial(dialProto, targetAddr, req.SourceIP, req.SourcePort)
 		if err != nil {
 			fmt.Fprintf(d.logWriter, "transparent dial failed, falling back: %v\n", err)
+			d.dialFallbackWarned.Do(func() {
+				logrus.WithError(err).Warn("port/builtin: source IP transparent: transparent dial failed, falling back to non-transparent mode; " +
+					"client source IPs will not be preserved for this connection (further occurrences are logged only at the debug level)")
+			})
 		}
 	}
 fallback:
@@ -348,6 +358,7 @@ func (d *childDriver) setupTransparentRouting() bool {
 			fmt.Fprintf(d.logWriter, "source IP transparent routing setup: %v: %s\n", err, out)
 		}
 	}
+	disableSrcValidMark(d.logWriter)
 	switch d.resolvedBackend {
 	case "nft":
 		d.installNFTRules()
@@ -355,6 +366,35 @@ func (d *childDriver) setupTransparentRouting() bool {
 		d.installIPTablesRules()
 	}
 	return true
+}
+
+// disableSrcValidMark sets net.ipv4.conf.*.src_valid_mark to 0.
+//
+// With src_valid_mark=1, the reverse-path check (fib_validate_source) of the
+// SYN-ACK coming back from a container (e.g., via a bridge) is performed with
+// fwmark 100, i.e., using table 100, where the container's address resolves
+// as "local". As accept_local is 0, the SYN-ACK is then dropped as a martian,
+// and the transparent dial times out.
+//
+// The value of src_valid_mark is inherited from the initial netns on creating
+// the child netns, so it may be 1 when the host has it (e.g., Tailscale sets
+// net.ipv4.conf.all.src_valid_mark=1).
+// https://github.com/rootless-containers/rootlesskit/issues/663
+//
+// The kernel evaluates "all" ORed with the per-interface value, so the
+// per-interface values (and "default", for the interfaces created later)
+// have to be reset as well.
+func disableSrcValidMark(logWriter io.Writer) {
+	paths, err := filepath.Glob("/proc/sys/net/ipv4/conf/*/src_valid_mark")
+	if err != nil {
+		fmt.Fprintf(logWriter, "source IP transparent routing setup: %v\n", err)
+		return
+	}
+	for _, p := range paths {
+		if err := os.WriteFile(p, []byte("0"), 0644); err != nil {
+			fmt.Fprintf(logWriter, "source IP transparent routing setup: failed to write %q: %v\n", p, err)
+		}
+	}
 }
 
 // probeNFT checks whether nft is available and usable (read-only).
