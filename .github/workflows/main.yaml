@@ -14,7 +14,7 @@ jobs:
     - name: "golangci-lint"
       uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
       with:
-        version: v2.13.2
+        version: v2.15.0
   test-unit:
     name: "Unit test"
     runs-on: ubuntu-26.04
@@ -277,7 +277,7 @@ jobs:
         # rootlesskit-docker-proxy is no longer used since Docker v28.
         #
         # The design of netns handling was changed in Docker v29.5.
-        docker_version: [27.5.1, 29.4.3, 29.8.0]
+        docker_version: [27.5.1, 29.4.3, 29.10.1]
     steps:
     - name: "Set up AppArmor"
       run: |
