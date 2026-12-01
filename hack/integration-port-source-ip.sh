@@ -9,13 +9,21 @@ ROOTLESSCTL="rootlessctl"
 # The source IP is not propagated for loopback addresses
 nonloopback="$(hostname -I | awk '{print $1}')"
 
-# test_source_ip NET PORT_DRIVER [ROOTLESSKIT ARGS...]
+# test_source_ip MODE NET PORT_DRIVER [ROOTLESSKIT ARGS...]
+#
+# MODE:
+# - "direct": the server runs directly in the child netns
+# - "veth": the server runs in a nested netns ("container") connected to the
+#   child netns via veth, with net.ipv4.conf.all.src_valid_mark=1 set in the
+#   child netns, as if it were inherited from the host (e.g., Tailscale).
+#   https://github.com/rootless-containers/rootlesskit/issues/663
 function test_source_ip() {
-	net="$1"
-	port_driver="$2"
-	shift 2
+	mode="$1"
+	net="$2"
+	port_driver="$3"
+	shift 3
 	rootlesskit_args="$@"
-	INFO "Testing net=\"${net}\" port_driver=\"${port_driver}\" rootlesskit_args=\"${rootlesskit_args}\""
+	INFO "Testing mode=\"${mode}\" net=\"${net}\" port_driver=\"${port_driver}\" rootlesskit_args=\"${rootlesskit_args}\""
 	tmp=$(mktemp -d)
 	state_dir=${tmp}/state
 	html_dir=${tmp}/html
@@ -27,6 +35,26 @@ echo "${REMOTE_ADDR}"
 EOF
 	chmod +x ${html_dir}/cgi-bin/ip
 	httpd="busybox httpd -f -v -p 80 -h ${html_dir}"
+	publish="0.0.0.0:8080:80/tcp"
+	if [ "${mode}" = "veth" ]; then
+		cat >${tmp}/veth.sh <<EOF
+#!/bin/sh
+set -eu
+sysctl -w net.ipv4.conf.all.src_valid_mark=1
+unshare -n sleep infinity &
+cpid=\$!
+sleep 0.5
+ip link add veth0 type veth peer name veth1 netns \${cpid}
+ip addr add 10.99.0.1/24 dev veth0
+ip link set veth0 up
+exec nsenter -n -t \${cpid} sh -c 'ip link set lo up && ip addr add 10.99.0.2/24 dev veth1 && ip link set veth1 up && ip route add default via 10.99.0.1 && exec ${httpd}'
+EOF
+		chmod +x ${tmp}/veth.sh
+		httpd="${tmp}/veth.sh"
+		publish="0.0.0.0:8080:10.99.0.2:80/tcp"
+		# --pidns: make sure that the "sleep infinity" process is killed on exit
+		rootlesskit_args="--pidns ${rootlesskit_args}"
+	fi
 	if echo "${rootlesskit_args}" | grep -q -- --detach-netns; then
 		# With --detach-netns, the child command runs in the host's network
 		# namespace, so the server has to enter the detached netns explicitly.
@@ -39,7 +67,7 @@ EOF
 		--copy-up=/etc \
 		--port-driver=${port_driver} \
 		--debug \
-		-p 0.0.0.0:8080:80/tcp \
+		-p ${publish} \
 		${rootlesskit_args} \
 		${httpd} \
 		2>&1 &
@@ -70,11 +98,13 @@ EOF
 	INFO "OK: sourceIPTransparentBackend=\"${backend}\", REMOTE_ADDR=\"${remote_addr}\""
 }
 
-test_source_ip slirp4netns builtin
-test_source_ip slirp4netns builtin --detach-netns
-test_source_ip gvisor-tap-vsock builtin
-test_source_ip gvisor-tap-vsock builtin --detach-netns
-test_source_ip gvisor-tap-vsock gvisor-tap-vsock
-test_source_ip gvisor-tap-vsock gvisor-tap-vsock --detach-netns
+for mode in direct veth; do
+	test_source_ip ${mode} slirp4netns builtin
+	test_source_ip ${mode} slirp4netns builtin --detach-netns
+	test_source_ip ${mode} gvisor-tap-vsock builtin
+	test_source_ip ${mode} gvisor-tap-vsock builtin --detach-netns
+done
+test_source_ip direct gvisor-tap-vsock gvisor-tap-vsock
+test_source_ip direct gvisor-tap-vsock gvisor-tap-vsock --detach-netns
 
 INFO "===== PASSING ====="
